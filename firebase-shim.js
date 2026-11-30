@@ -34,7 +34,7 @@ try {
 const app = fb.initializeApp(CFG.firebase);
 const auth = fb.getAuth(app);
 let fs;
-try { fs = fb.initializeFirestore(app, { localCache: fb.persistentLocalCache({ tabManager: fb.persistentMultipleTabManager() }) }); }
+try { fs = fb.initializeFirestore(app, { experimentalAutoDetectLongPolling: true, localCache: fb.persistentLocalCache({ tabManager: fb.persistentMultipleTabManager() }) }); }
 catch (e) { fs = fb.getFirestore(app); }
 
 const nice = e => {

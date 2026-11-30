@@ -332,7 +332,8 @@ function renderSign(){
   if(S.project&&!projById(S.project)&&S.loaded.projects) S.project=null;
   if(!S.project){
     pane.append(h("h2",null,"Which project are you on?"));
-    if(!S.projects.length) pane.append(h("div",{class:"card empty"},S.loaded.projects?"No projects are set up yet.":"Loading projects...",h("br"),S.isAdmin&&S.loaded.projects?"Open Setup to add them.":""));
+    if(!S.projects.length&&S.projectsOffline) pane.append(h("div",{class:"card empty"},h("b",null,"Cannot reach the sign-in system."),h("br"),"This phone is not getting through to the database, even though the signal may be fine. Try switching Wi-Fi off and using mobile data (or the other way round), turn off any VPN, private relay or ad blocker, then reload.",h("br"),h("button",{class:"btn primary",style:"margin-top:12px",onclick:()=>location.reload()},"Try again")));
+    else if(!S.projects.length) pane.append(h("div",{class:"card empty"},S.loaded.projects?"No projects are set up yet.":"Loading projects...",h("br"),S.isAdmin&&S.loaded.projects?"Open Setup to add them.":""));
     S.projects.forEach(p=>pane.append(h("button",{class:"projbtn",onclick:()=>{S.project=p.id;S.company="";S.q="";S.view="";render();}},h("b",{text:p.name}),h("span",{"aria-hidden":"true"},"›"))));
     return;
   }
@@ -1367,9 +1368,12 @@ function subscribe(){
     S.openAll=snap.docs.map(d=>({...d.data(),_id:d.id})); render(true);
   },()=>{});
   S.db.doc("config/projects").onSnapshot(snap=>{
+    /* an empty answer from the phone's own cache means "could not reach the database", not "no projects" */
+    if(!snap.exists&&snap.metadata&&snap.metadata.fromCache){ S.reachable=false; S.projectsOffline=true; render(true); return; }
+    S.projectsOffline=false;
     S.projects=(snap.exists&&Array.isArray(snap.data().list))?snap.data().list:[];
     S.loaded.projects=true; render(true);
-  },()=>{});
+  },()=>{S.reachable=false;S.projectsOffline=true;render(true);});
   S.db.doc("config/report").onSnapshot(snap=>{
     const s=snap.exists?snap.data().sort:""; S.sortBy=(s==="first"||s==="last")?s:"time"; render(true);
   },()=>{});
