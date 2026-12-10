@@ -202,6 +202,25 @@ function openSheet(build){
 }
 
 /* ---------- writes ---------- */
+/* Writes while the signal is down: the database keeps them on the phone and sends them when the signal returns, but never answers until then.
+   So after a few seconds we stop waiting, tell the person it is saved on the phone, and keep a "waiting to send" note on screen. */
+const PAGE_T0=Date.now();
+function pendList(){ try{return JSON.parse(localStorage.getItem("si.pending")||"[]");}catch(e){return [];} }
+function pendSet(l){ try{localStorage.setItem("si.pending",JSON.stringify(l));}catch(e){} }
+function pendDrop(id){ pendSet(pendList().filter(x=>x.id!==id)); render(true); }
+function pendStale(){ const l=pendList(); const keep=l.filter(x=>x.at>=PAGE_T0); if(keep.length!==l.length){ pendSet(keep); render(true); } }
+async function writeOrQueue(work,label){
+  const id=label+"|"+Date.now();
+  const p=Promise.resolve().then(work);
+  const wait=(typeof navigator!=="undefined"&&navigator.onLine===false)?1500:7000;
+  const first=await Promise.race([p.then(()=>"ok"),new Promise(r=>setTimeout(()=>r("slow"),wait))]);
+  if(first==="slow"){
+    pendSet(pendList().concat([{id,label,at:Date.now()}])); render(true);
+    p.then(()=>{pendDrop(id);toast("Sent: "+label);},e=>{pendDrop(id); if(!(e&&e.already)) toast("Could not send: "+label+". Please try again.");});
+    return "queued";
+  }
+  return "ok";
+}
 async function safeWrite(fn,okMsg){
   try{await fn(); if(okMsg) toast(okMsg); return true;}
   catch(e){
@@ -268,7 +287,8 @@ function sheetSignIn(opts){
       const doc={...rec,date:S.today,day:dayName(S.today),project:S.project,projectName:proj.name,area:areaSel?areaSel.value:"",timeIn:tin.value,timeOut:"",signedAt:new Date().toISOString()};
       const docId=S.today+"_"+S.project+"_"+rec.personId;
       /* A retry after a dropped signal may find the signature already saved (contractors cannot overwrite it): carry on to the attendance record */
-      const ok=await safeWrite(async()=>{
+      let queued=false;
+      const ok=await safeWrite(async()=>{ const rs=await writeOrQueue(async()=>{
         try{ await S.db.doc("sigs/"+docId).set({date:S.today,sig:pad.value()}); }   /* signatures are kept apart so only supervisors can read them */
         catch(e){ if(!(e&&String(e.code||"").includes("permission-denied"))) throw e; }
         try{ await S.db.doc("attendance/"+docId).set(doc); }
@@ -279,7 +299,8 @@ function sheetSignIn(opts){
           }
           throw e;
         }
-      },"Signed in: "+rec.name);
+      },"sign-in for "+rec.name); queued=rs==="queued"; },null);
+      if(ok) toast(queued?"No connection. Saved on this phone and will send when your signal returns. Do not sign in again.":"Signed in: "+rec.name);
       if(ok&&lite()) S.liteOpen.at=0;
       if(ok) close();
       else go.disabled=false;
@@ -313,7 +334,9 @@ function sheetSignOut(r){
       if(!tout.value){err.textContent="Enter your time out.";return;}
       if(tout.value<r.timeIn){err.textContent="Time out is earlier than time in ("+r.timeIn+").";return;}
       go.disabled=true;
-      const ok=await safeWrite(()=>S.db.doc("attendance/"+r._id).update({timeOut:tout.value,outAt:new Date().toISOString()}),"Signed out: "+r.name);
+      let queued=false;
+      const ok=await safeWrite(async()=>{ queued=(await writeOrQueue(()=>S.db.doc("attendance/"+r._id).update({timeOut:tout.value,outAt:new Date().toISOString()}),"sign-out for "+r.name))==="queued"; },null);
+      if(ok) toast(queued?"No connection. Saved on this phone and will send when your signal returns. Do not sign out again.":"Signed out: "+r.name);
       if(ok&&lite()){ S.liteOpen.rows=S.liteOpen.rows.filter(x=>x._id!==r._id); S.liteOpen.at=0; }
       if(ok) close(); else go.disabled=false;
     });
@@ -1194,6 +1217,7 @@ function render(soft){
   chip.hidden=!rl; chip.textContent=rl;
   const st=$("#status");
   if(!S.booted){st.hidden=true;}
+  else if(pendList().length){const n=pendList().length;st.hidden=false;st.className="banner warn";st.textContent=n+(n===1?" entry is":" entries are")+" waiting to send. Saved on this phone, it will send when your signal returns. Do not enter it again. Tip: switch Wi-Fi off and use mobile data.";}
   else if(!S.db){st.hidden=false;st.className="banner bad";st.textContent="The sign-in list is not available. Check your signal and reload the page.";}
   else if(!S.reachable){st.hidden=false;st.className="banner warn";st.textContent="Cannot reach the shared list yet. What you see may be out of date.";}
   else st.hidden=true;
@@ -1359,7 +1383,7 @@ function subscribe(){
   S.connectTimer=setTimeout(()=>{S.reachable=false;render(true);},10000);
   S.db.collection("roster").onSnapshot(snap=>{
     S.roster=snap.docs.map(d=>({...d.data(),id:d.id})).sort((a,b)=>(a.order||999)-(b.order||999)||a.name.localeCompare(b.name));
-    S.loaded.roster=true; if(!snap.metadata.fromCache){S.reachable=true;clearTimeout(S.connectTimer);} render(true);
+    S.loaded.roster=true; if(!snap.metadata.fromCache){S.reachable=true;clearTimeout(S.connectTimer);setTimeout(pendStale,15000);} render(true);
   },()=>{S.reachable=false;render(true);});
   if(S.isAdmin) S.db.collection("members").onSnapshot(snap=>{
     S.members=snap.docs.map(d=>({id:d.id,role:d.data().role,reports:d.data().reports})); render(true);
