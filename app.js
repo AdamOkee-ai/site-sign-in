@@ -82,9 +82,9 @@ const coById=id=>S.roster.find(c=>c.id===id);
 function lite(){return !S.isAdmin&&!S.isSuper;}
 S.liteOpen={proj:"",rows:[],at:0,loading:false};
 S.sumOpen=new Set();
-async function fetchLiteOpen(force){
+async function fetchLiteOpen(force,ttl){
   const L=S.liteOpen; if(!S.db||!S.project||L.loading) return;
-  if(!force&&L.proj===S.project&&Date.now()-L.at<45000) return;
+  if(!force&&L.proj===S.project&&Date.now()-L.at<(ttl||45000)) return;
   L.loading=true; L.proj=S.project;
   try{
     const sn=await S.db.collection("attendance").where("date","==",S.today).where("project","==",S.project).where("timeOut","==","").get();
@@ -221,6 +221,16 @@ async function writeOrQueue(work,label){
   }
   return "ok";
 }
+/* who signed a person out: site-team sign-outs are stamped with outBy; a contractor's own carries only outAt (the moment they tapped).
+   Older records (before this was added) are left unlabelled. */
+const OUT_LABEL_FROM="2026-12-14T08:30:00Z";
+function hm(iso){const d=new Date(iso);return isFinite(d)?String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0"):"";}
+function outNote(r){
+  if(!r||!r.timeOut) return "";
+  if(r.outBy) return "Signed out by site team ("+String(r.outBy).split("@")[0]+")"+(r.outAt?", entered at "+hm(r.outAt):"");
+  if(r.outAt&&r.outAt>=OUT_LABEL_FROM) return "Signed out by themselves at "+hm(r.outAt);
+  return "";
+}
 async function safeWrite(fn,okMsg){
   try{await fn(); if(okMsg) toast(okMsg); return true;}
   catch(e){
@@ -333,14 +343,56 @@ function sheetSignOut(r){
     go.addEventListener("click",async()=>{
       if(!tout.value){err.textContent="Enter your time out.";return;}
       if(tout.value<r.timeIn){err.textContent="Time out is earlier than time in ("+r.timeIn+").";return;}
-      go.disabled=true;
-      let queued=false;
-      const ok=await safeWrite(async()=>{ queued=(await writeOrQueue(()=>S.db.doc("attendance/"+r._id).update({timeOut:tout.value,outAt:new Date().toISOString()}),"sign-out for "+r.name))==="queued"; },null);
-      if(ok) toast(queued?"No connection. Saved on this phone and will send when your signal returns. Do not sign out again.":"Signed out: "+r.name);
-      if(ok&&lite()){ S.liteOpen.rows=S.liteOpen.rows.filter(x=>x._id!==r._id); S.liteOpen.at=0; }
-      if(ok) close(); else go.disabled=false;
+      go.disabled=true; err.textContent="";
+      const stamp={timeOut:tout.value,outAt:new Date().toISOString()};
+      if(S.isAdmin||S.isSuper) stamp.outBy=(S.B&&S.B.email)||"site team";
+      let res;
+      try{ res=await writeOrQueue(()=>S.db.doc("attendance/"+r._id).update(stamp),"sign-out for "+r.name); }
+      catch(e){ go.disabled=false; await explainSignOutFail(e,r,sheet,close,err); return; }
+      if(lite()){ S.liteOpen.rows=S.liteOpen.rows.filter(x=>x._id!==r._id); S.liteOpen.at=0; }
+      showSignOutDone(sheet,close,r,stamp.timeOut,res==="queued");
     });
   });
+}
+/* the "it worked" (or "NOT sent yet") screen: big and clear so the person, and anyone watching, can see what happened */
+function showSignOutDone(sheet,close,r,timeOut,queued){
+  const now=new Date(), ss=hm(now.toISOString())+":"+String(now.getSeconds()).padStart(2,"0");
+  const box=queued
+    ?h("div",{style:"background:var(--warn-bg);color:var(--warn);border-radius:12px;padding:22px;text-align:center;display:grid;gap:8px",role:"alert"},
+        h("div",{style:"font-size:22px;font-weight:800"},"NOT SENT YET"),
+        h("div",null,"No connection. Your sign-out is saved on this phone only and will send when your signal returns."),
+        h("div",{style:"font-weight:700"},"Keep this page open. Do not sign out again. Try switching Wi-Fi off and using mobile data."))
+    :h("div",{style:"background:var(--good-bg);color:var(--good);border-radius:12px;padding:22px;text-align:center;display:grid;gap:6px",role:"status"},
+        h("div",{style:"font-size:34px;line-height:1"},"✓"),
+        h("div",{style:"font-size:22px;font-weight:800"},"Signed out"),
+        h("div",{style:"font-weight:700"},r.name),
+        h("div",null,r.company+"  ·  Time out "+timeOut),
+        h("div",{class:"small"},"Saved on the site system at "+ss));
+  sheet.replaceChildren(box,h("div",{class:"row end",style:"margin-top:14px"},h("button",{class:"btn primary",onclick:close},"Done")));
+}
+/* a failed sign-out: say what really happened instead of a vague "no permission" */
+async function explainSignOutFail(e,r,sheet,close,err){
+  const c=String((e&&e.code)||"");
+  if(S.db&&(c.includes("permission-denied")||c.includes("failed-precondition")||c.includes("not-found"))){
+    let doc=null,known=false;
+    try{ const sn=await S.db.doc("attendance/"+r._id).get(); known=true; doc=sn&&sn.exists?sn.data():null; }catch(_){}
+    if(known&&!doc){ err.textContent="No sign-in was found for "+r.name+" today. Ask the site team."; if(lite()){S.liteOpen.at=0; fetchLiteOpen(true);} return; }
+    if(known&&doc&&doc.timeOut){
+      if(lite()){ S.liteOpen.rows=S.liteOpen.rows.filter(x=>x._id!==r._id); S.liteOpen.at=0; fetchLiteOpen(true); }
+      const how=outNote(doc);
+      sheet.replaceChildren(
+        h("div",{style:"background:var(--sunk);border:1px solid var(--line);border-radius:12px;padding:22px;text-align:center;display:grid;gap:8px",role:"status"},
+          h("div",{style:"font-size:20px;font-weight:800"},"Already signed out"),
+          h("div",{style:"font-weight:700"},r.name),
+          h("div",null,"Signed out at "+doc.timeOut+" today."),
+          how?h("div",{class:"small"},how+"."):null,
+          h("div",{class:"small"},"Nothing more to do. If that is wrong, tell the site team.")),
+        h("div",{class:"row end",style:"margin-top:14px"},h("button",{class:"btn primary",onclick:close},"Close")));
+      return;
+    }
+    if(known&&doc){ err.textContent="This phone was refused when signing you out. Close the page, open it again and try once more. If it still fails, tell the site team."; return; }
+  }
+  err.textContent="Could not reach the system. Check your signal (try switching Wi-Fi off and using mobile data) and tap again. You are NOT signed out yet.";
 }
 
 /* ---------- Sign in pane ---------- */
@@ -418,7 +470,7 @@ function renderSign(){
   pane.append(h("p",{class:"muted small",style:"text-align:center;margin:14px 0 0"},"Can't find your name? Ask the site team to add you."));
 }
 function renderSignOut(pane){
-  if(lite()) fetchLiteOpen(false);
+  if(lite()) fetchLiteOpen(false,15000); /* fresh list each time the tab is opened */
   const here=(lite()?(S.liteOpen.proj===S.project?S.liteOpen.rows:[]):S.att.filter(a=>a.project===S.project&&!a.timeOut)).slice().sort((a,b)=>a.name.localeCompare(b.name));
   const q=h("input",{type:"search",id:"q",placeholder:"Search your name or company",value:S.q,"aria-label":"Search people on site",autocomplete:"off"});
   const box=h("div",{class:"card"});
@@ -491,7 +543,7 @@ function renderList(){
       g.rows.forEach(r=>{
         const actions=[];
         if(S.canWrite&&!r.timeOut&&(S.date===S.today||S.isAdmin)) actions.push(h("button",{class:"btn sm",onclick:()=>sheetSignOut(r)},S.date===S.today?"Sign out":"Set time out"));
-        if(S.isAdmin&&r.timeOut) actions.push(h("button",{class:"btn sm",onclick:async()=>{await safeWrite(()=>S.db.doc("attendance/"+r._id).update({timeOut:""}),"Sign-out removed");}},"Undo out"));
+        if(S.isAdmin&&r.timeOut) actions.push(h("button",{class:"btn sm",onclick:async()=>{await safeWrite(()=>S.db.doc("attendance/"+r._id).update({timeOut:"",outAt:"",outBy:""}),"Sign-out removed");}},"Undo out"));
         if(S.isAdmin&&r.walkIn&&!(coById(r.companyId)&&coById(r.companyId).people.some(p=>p.id===r.personId))) actions.push(h("button",{class:"btn sm",onclick:()=>addWalkInToRoster(r)},"Add to roster"));
         if(S.isAdmin) actions.push(h("button",{class:"btn sm danger",onclick:()=>confirmDelete(r)},"Delete"));
         list.append(h("div",{class:"person",style:"flex-wrap:wrap"},
@@ -499,7 +551,7 @@ function renderList(){
             h("div",{class:"meta"},numOf(r)?h("span",{class:"tag",text:"No. "+numOf(r)}):null,r.role?h("span",{class:"tag",text:r.role}):null,r.walkIn?h("span",{class:"tag",text:"Not on list"}):null,viewId()==="all"&&r.project?h("span",{class:"tag",text:r.projectName||projName(r.project)}):null,r.area?h("span",{class:"tag",text:r.area}):null)),
           h("div",{style:"display:flex;flex-direction:column;align-items:flex-end;gap:4px"},
             h("span",{class:"pill "+(r.timeOut?"out":"in"),text:r.timeOut?"Out":"On site"}),
-            h("span",{class:"times",text:r.timeIn+" – "+(r.timeOut||"…")})),
+            h("span",{class:"times",text:r.timeIn+" – "+(r.timeOut||"…")}),S.isAdmin&&outNote(r)?h("span",{class:"muted small",style:"text-align:right",text:outNote(r)}):null),
           S.sigs[r._id]?sigSVG(S.sigs[r._id]):null,
           actions.length?h("div",{class:"row end",style:"width:100%"},actions):null));
       });
@@ -749,9 +801,9 @@ function summaryText(){
 }
 function csvText(){
   const esc=v=>{v=String(v==null?"":v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;};
-  const head=["Date","Day","Project","Area","Company","Name","Clock no.","Role","Time in","Time out","Not on roster"];
+  const head=["Date","Day","Project","Area","Company","Name","Clock no.","Role","Time in","Time out","Signed out by","Not on roster"];
   const out=[head.map(esc).join(",")];
-  groupByCompany(att()).forEach(g=>g.rows.forEach(r=>out.push([r.date,r.day,r.projectName||projName(r.project),r.area||"",r.company,r.name,numOf(r),r.role,r.timeIn,r.timeOut,r.walkIn?"Yes":""].map(esc).join(","))));
+  groupByCompany(att()).forEach(g=>g.rows.forEach(r=>out.push([r.date,r.day,r.projectName||projName(r.project),r.area||"",r.company,r.name,numOf(r),r.role,r.timeIn,r.timeOut,outNote(r),r.walkIn?"Yes":""].map(esc).join(","))));
   return "﻿"+out.join("\r\n");
 }
 function renderSummary(){
@@ -805,10 +857,10 @@ function renderSummary(){
         g.rows.forEach(r=>{
           const actions=[];
           if(S.canWrite&&!r.timeOut&&(S.date===S.today||S.isAdmin)) actions.push(h("button",{class:"btn sm",onclick:()=>sheetSignOut(r)},S.date===S.today?"Sign out":"Set time out"));
-          if(S.isAdmin&&r.timeOut) actions.push(h("button",{class:"btn sm",onclick:async()=>{await safeWrite(()=>S.db.doc("attendance/"+r._id).update({timeOut:""}),"Sign-out removed");}},"Undo out"));
+          if(S.isAdmin&&r.timeOut) actions.push(h("button",{class:"btn sm",onclick:async()=>{await safeWrite(()=>S.db.doc("attendance/"+r._id).update({timeOut:"",outAt:"",outBy:""}),"Sign-out removed");}},"Undo out"));
           list.append(h("div",{class:"person",style:"flex-wrap:wrap"},
             h("div",{class:"who"},h("div",{class:"nm",text:r.name}),h("div",{class:"meta"},numOf(r)?h("span",{class:"tag",text:"No. "+numOf(r)}):null,r.role?h("span",{class:"tag",text:discOf(r.role)}):null,viewId()==="all"&&r.projectName?h("span",{class:"tag",text:r.projectName}):null)),
-            h("div",{style:"display:flex;flex-direction:column;align-items:flex-end;gap:4px"},h("span",{class:"pill "+(r.timeOut?"out":"in"),text:r.timeOut?"Out":"On site"}),h("span",{class:"times",text:r.timeIn+" – "+(r.timeOut||"…")})),
+            h("div",{style:"display:flex;flex-direction:column;align-items:flex-end;gap:4px"},h("span",{class:"pill "+(r.timeOut?"out":"in"),text:r.timeOut?"Out":"On site"}),h("span",{class:"times",text:r.timeIn+" – "+(r.timeOut||"…")}),S.isAdmin&&outNote(r)?h("span",{class:"muted small",style:"text-align:right",text:outNote(r)}):null),
             actions.length?h("div",{class:"row end",style:"width:100%"},actions):null));
         });
         bars.append(list);
