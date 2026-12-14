@@ -2,15 +2,16 @@ name: Daily attendance report
 
 on:
   schedule:
-    # Three runs a day so the report goes out at 21:00 UK time in both summer and winter, and a dropped run is caught by the next one.
-    # The script only sends from 21:00 to 23:59 London time, and only once a day.
+    # Three evening runs so the report goes out at 21:00 UK time in summer and winter, plus a morning run.
+    # GitHub often starts scheduled runs hours late, so every run sends any finished day not yet sent (today only after 21:00).
     - cron: '5 20 * * *'
     - cron: '5 21 * * *'
     - cron: '5 22 * * *'
+    - cron: '35 6 * * *'
   workflow_dispatch:
     inputs:
       date:
-        description: 'Report date as YYYY-MM-DD (leave blank for today)'
+        description: 'Blank = today (re-run). One date YYYY-MM-DD = re-run that day. A range YYYY-MM-DD..YYYY-MM-DD = send missing days'
         required: false
         default: ''
 
