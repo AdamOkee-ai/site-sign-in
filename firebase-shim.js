@@ -117,7 +117,7 @@ function makeBackend(user, role) {
     email: user.isAnonymous ? '' : (user.email || '').toLowerCase(),
     db: window.SIDb.make(fb, fs),
     download: async (filename, data) => {
-      const type = /\.pdf$/i.test(filename) ? 'application/pdf' : /\.csv$/i.test(filename) ? 'text/csv' : 'application/octet-stream';
+      const type = /\.pdf$/i.test(filename) ? 'application/pdf' : /\.csv$/i.test(filename) ? 'text/csv' : /\.xlsx$/i.test(filename) ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' : 'application/octet-stream';
       const blob = new Blob([data], { type });
       const mobile = /iPhone|iPad|Android/i.test(navigator.userAgent);
       if (mobile && navigator.canShare) {

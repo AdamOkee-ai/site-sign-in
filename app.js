@@ -917,7 +917,7 @@ function renderSetup(){
   const pane=$("#pane-setup"); pane.replaceChildren();
   pane.append(h("h2",null,"Setup"));
   pane.append(projectsCard());
-  pane.append(accessCard(), membersCard(), importCard(), numbersCard(), syncCard());
+  pane.append(accessCard(), membersCard(), importCard(), numbersCard(), syncCard(), rolesCard());
   const box=h("div",{class:"card"});
   S.roster.forEach(co=>{
     const nf=h("input",{type:"text",placeholder:"First name","aria-label":"First name"});
@@ -1240,6 +1240,121 @@ function numbersCard(){
       let data; try{data=JSON.parse(await f.text());}catch(e){toast("That file could not be read.");return;}
       if(!Array.isArray(data)){toast("That file is not a clock numbers list.");return;}
       await applyNumbers(data); file.value="";}},"Import numbers")));
+}
+/* ---------- Check roles in Excel (site team): download everyone with a role dropdown, fix it, import it back ---------- */
+const ROLE_SHEET_ROWS=80;
+function roleChoices(roster){
+  const seen=new Map();
+  const add=v=>{const t=String(v||"").trim(); if(!t) return; const k=t.toLowerCase(); seen.set(k,(seen.get(k)||{t,n:0})); seen.get(k).n++;};
+  roster.forEach(c=>(c.people||[]).forEach(p=>add(p.r)));
+  roster.forEach(c=>(c.people||[]).forEach(p=>{const d=discOf(p.r); if(d&&d!=="Not set") add(d);}));
+  return [...seen.values()].sort((a,b)=>b.n-a.n||a.t.localeCompare(b.t)).map(x=>x.t).slice(0,ROLE_SHEET_ROWS-5);
+}
+function buildRoleBook(XL,roster){
+  const wb=new XL.Workbook();
+  const ws=wb.addWorksheet("Roster",{views:[{state:"frozen",ySplit:1}]});
+  ws.columns=[{header:"Company",width:30},{header:"First name",width:18},{header:"Surname",width:22},{header:"Clock no.",width:11},{header:"Current role",width:20},{header:"Correct role (choose from the list)",width:30},{header:"Changed?",width:11},{header:"Person ID (do not edit)",width:24}];
+  const hd=ws.getRow(1); hd.font={bold:true,color:{argb:"FFFFFFFF"}}; hd.fill={type:"pattern",pattern:"solid",fgColor:{argb:"FF14171B"}}; hd.height=22;
+  const list=[]; roster.forEach(c=>(c.people||[]).forEach(p=>list.push({c,p})));
+  list.sort((a,b)=>String(a.c.name).localeCompare(String(b.c.name))||String(a.p.l||"").localeCompare(String(b.p.l||""))||String(a.p.f||"").localeCompare(String(b.p.f||"")));
+  list.forEach(({c,p},i)=>{
+    const r=i+2, cur=String(p.r||"").trim();
+    ws.addRow([c.name,p.f||"",p.l||"",p.n==null?"":p.n,cur,cur,{formula:'IF(AND(F'+r+'<>"",LOWER(F'+r+')<>LOWER(E'+r+')),"CHANGE","")',result:""},p.id]);
+    ws.getCell("F"+r).dataValidation={type:"list",allowBlank:true,formulae:["Roles!$A$2:$A$"+ROLE_SHEET_ROWS],showErrorMessage:true,errorStyle:"warning",errorTitle:"Not in the list",error:"That role is not on the Roles sheet. Add it there first, or choose Yes to use it anyway."};
+    ws.getCell("E"+r).font={color:{argb:"FF6B7280"}}; ws.getCell("H"+r).font={color:{argb:"FF9CA3AF"},size:9};
+    ws.getCell("F"+r).fill={type:"pattern",pattern:"solid",fgColor:{argb:"FFF3F4F6"}};
+  });
+  const last=Math.max(2,list.length+1);
+  ws.autoFilter="A1:H"+last;
+  ws.addConditionalFormatting({ref:"A2:H"+last,rules:[{type:"expression",formulae:['$G2="CHANGE"'],style:{fill:{type:"pattern",pattern:"solid",bgColor:{argb:"FFFFF2CC"}}}}]});
+  const rs=wb.addWorksheet("Roles");
+  rs.columns=[{header:"Roles (the dropdown list)",width:34},{header:"",width:4},{header:"Notes",width:70}];
+  rs.getRow(1).font={bold:true};
+  roleChoices(roster).forEach((t,i)=>rs.getCell("A"+(i+2)).value=t);
+  rs.getCell("C2").value="Add any new role at the bottom of column A. It then appears in the dropdown on the Roster sheet.";
+  const hw=wb.addWorksheet("How to use");
+  hw.columns=[{width:100}];
+  ["How to use this file","1. On the Roster sheet, change the Correct role column (column F) for anyone whose role is wrong. Use the dropdown.","2. Leave it as it is for people whose role is already right. Rows that differ from Current role turn yellow and say CHANGE.","3. Do not change the Person ID column and do not rename the sheets or the column headings.","4. Save the file, then in the app go to Setup > Check roles and choose Import roles from Excel. You see every change before anything is saved."].forEach((t,i)=>{hw.getCell("A"+(i+1)).value=t; if(!i) hw.getCell("A1").font={bold:true,size:14};});
+  return wb;
+}
+async function readRoleBook(XL,buf){
+  const wb=new XL.Workbook(); await wb.xlsx.load(buf);
+  const ws=wb.getWorksheet("Roster")||wb.worksheets[0]; if(!ws) return null;
+  const val=c=>{const v=c&&c.value; if(v==null) return ""; if(typeof v==="object"){ if(v.result!=null) return String(v.result).trim(); if(v.richText) return v.richText.map(x=>x.text).join("").trim(); if(v.text!=null) return String(v.text).trim(); return ""; } return String(v).trim();};
+  const col={}; ws.getRow(1).eachCell((c,i)=>{const t=val(c).toLowerCase(); if(t.startsWith("company")) col.co=i; else if(t.startsWith("first")) col.f=i; else if(t.startsWith("surname")) col.l=i; else if(t.startsWith("correct role")) col.r=i; else if(t.startsWith("person id")) col.id=i; else if(t.startsWith("current role")) col.cur=i;});
+  if(!col.co||!col.r||!(col.id||(col.f&&col.l))) return null;
+  const rows=[]; ws.eachRow((row,n)=>{ if(n===1) return; const o={co:val(row.getCell(col.co)),f:col.f?val(row.getCell(col.f)):"",l:col.l?val(row.getCell(col.l)):"",id:col.id?val(row.getCell(col.id)):"",r:val(row.getCell(col.r))}; if(o.co&&(o.id||(o.f&&o.l))) rows.push(o); });
+  return rows;
+}
+function planRoles(rows){
+  const plan=new Map(), unmatched=[]; let same=0,blank=0;
+  rows.forEach(x=>{
+    const co=S.roster.find(c=>String(c.name).trim().toLowerCase()===x.co.trim().toLowerCase());
+    let p=co&&(co.people||[]).find(q=>x.id&&q.id===x.id);
+    if(co&&!p) p=(co.people||[]).find(q=>nkey(q)===nkey({f:x.f,l:x.l}));
+    if(!co||!p){ unmatched.push(x); return; }
+    if(!x.r){ blank++; return; }
+    if(x.r.toLowerCase()===String(p.r||"").trim().toLowerCase()){ same++; return; }
+    if(!plan.has(co.id)) plan.set(co.id,{id:co.id,name:co.name,changes:[]});
+    plan.get(co.id).changes.push({id:p.id,p,r:x.r});
+  });
+  return {plan:[...plan.values()],unmatched,same,blank};
+}
+function sheetRoles(res){
+  openSheet((sheet,close)=>{
+    const n=res.plan.reduce((a,e)=>a+e.changes.length,0);
+    sheet.append(h("h2",null,"Check before updating roles",h("small",null,n+" role"+(n===1?"":"s")+" to change. "+res.same+" already right. Nothing changes until you tap Apply.")));
+    if(!n){ sheet.append(h("p",null,"No roles are different from the roster."),h("div",{class:"row end"},h("button",{class:"btn",onclick:close},"Close"))); return; }
+    res.plan.forEach(e=>{
+      const box=h("div",{class:"card pad",style:"display:grid;gap:4px;margin:8px 0"},h("b",null,e.name+" ("+e.changes.length+")"));
+      e.changes.forEach(c=>box.append(h("div",{class:"small"},fullName(c.p)+":  "+(c.p.r||"no role")+"  →  ",h("b",null,c.r))));
+      sheet.append(box);
+    });
+    if(res.unmatched.length) sheet.append(h("div",{class:"banner warn small"},res.unmatched.length+" row"+(res.unmatched.length===1?"":"s")+" in the file did not match anyone on the roster and will be ignored: "+res.unmatched.slice(0,8).map(x=>(x.f+" "+x.l).trim()||x.id).join(", ")+(res.unmatched.length>8?"…":"")));
+    const today=h("input",{type:"checkbox",checked:true,id:"rl-today"});
+    sheet.append(h("label",{style:"display:flex;gap:10px;align-items:flex-start;margin:10px 0"},today,h("span",null,"Also correct today's sign-ins for these people. Earlier days keep the role they were signed in with, so past reports do not change.")));
+    const go=h("button",{class:"btn primary"},"Apply changes");
+    sheet.append(h("div",{class:"row end"},h("button",{class:"btn",onclick:close},"Cancel"),go));
+    go.addEventListener("click",async()=>{
+      go.disabled=true; let done=0;
+      for(const e of res.plan){
+        const cur=coById(e.id); if(!cur) continue;
+        const m=new Map(e.changes.map(c=>[c.id,c.r]));
+        const ok=await safeWrite(()=>S.db.doc("roster/"+e.id).update({people:cur.people.map(p=>m.has(p.id)?{...p,r:m.get(p.id)}:p)}));
+        if(!ok){ toast("Stopped after "+done+" change"+(done===1?"":"s")+". Nothing else was changed."); go.disabled=false; return; }
+        done+=e.changes.length;
+        if(today.checked) for(const a of S.att.filter(a=>a.date===S.today&&a.companyId===e.id&&m.has(a.personId)&&String(a.role||"")!==m.get(a.personId))){
+          try{ await S.db.doc("attendance/"+a._id).update({role:m.get(a.personId)}); }catch(_){}
+        }
+      }
+      close(); toast(done+" role"+(done===1?"":"s")+" updated");
+    });
+  });
+}
+let XL_P=null;
+function loadExcelJS(){
+  if(window.ExcelJS) return Promise.resolve(window.ExcelJS);
+  if(XL_P) return XL_P;
+  XL_P=new Promise((res,rej)=>{const s=document.createElement("script"); s.src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"; s.onload=()=>window.ExcelJS?res(window.ExcelJS):rej(new Error("x")); s.onerror=()=>{XL_P=null;rej(new Error("x"));}; document.head.append(s);});
+  return XL_P;
+}
+function rolesCard(){
+  const file=h("input",{type:"file",accept:".xlsx","aria-label":"Choose the corrected roles file"});
+  return h("div",{class:"card pad",style:"display:grid;gap:10px"},
+    h("h3",null,"Check roles"),
+    h("div",{class:"muted small"},"Download everyone on the roster in an Excel file with a dropdown to pick the correct role. Fix the roles, save the file, then import it back. You see every change first and nothing is saved until you tap Apply."),
+    h("div",{class:"row"},h("button",{class:"btn sm",onclick:async()=>{
+      if(!S.downloads){toast("Downloads are not available here.");return;}
+      if(!S.roster.length){toast("The roster is empty.");return;}
+      try{ const XL=await loadExcelJS(); const buf=await buildRoleBook(XL,S.roster).xlsx.writeBuffer();
+        await S.downloads.save({filename:"roster-roles-"+S.today+".xlsx",data:buf}); }
+      catch(e){ if(!e||e.code!=="declined") toast("Could not create the Excel file. Check your signal and try again."); }}},"Download roster (Excel)")),
+    h("label",{class:"f"},"Corrected file (.xlsx)",file),
+    h("div",{class:"row end"},h("button",{class:"btn sm primary",onclick:async()=>{
+      const f=file.files&&file.files[0]; if(!f){toast("Choose a file first.");return;}
+      let rows; try{ const XL=await loadExcelJS(); rows=await readRoleBook(XL,await f.arrayBuffer()); }catch(e){ toast("That file could not be read."); return; }
+      if(!rows){ toast("That is not the roles file. Download a fresh one and use that."); return; }
+      sheetRoles(planRoles(rows)); file.value="";}},"Import roles from Excel")));
 }
 function confirmRemoveCompany(co){
   openSheet((sheet,close)=>{
